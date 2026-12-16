@@ -1,0 +1,84 @@
+name: "Upload Artifacts to dbt-pulse"
+description: "Gzip and upload dbt manifest.json, run_results.json, and catalog.json to dbt-pulse."
+branding:
+  icon: "activity"
+  color: "orange"
+
+inputs:
+  api-key:
+    description: "Your dbt-pulse project ingest API key (dbtp_...)"
+    required: true
+  api-url:
+    description: "Your dbt-pulse API base URL (must use https://)"
+    required: true
+  target-dir:
+    description: "Path to dbt target directory"
+    required: false
+    default: "target"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Compress and upload dbt artifacts
+      shell: bash
+      env:
+        DBT_PULSE_API_KEY: ${{ inputs.api-key }}
+        DBT_PULSE_URL: ${{ inputs.api-url }}
+        TARGET_DIR: ${{ inputs.target-dir }}
+      run: |
+        set -euo pipefail
+
+        case "$DBT_PULSE_URL" in
+          https://*) ;;
+          *)
+            echo "Error: api-url must start with https://" >&2
+            exit 1
+            ;;
+        esac
+
+        if [[ ! "$DBT_PULSE_API_KEY" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+          echo "Error: api-key contains invalid characters" >&2
+          exit 1
+        fi
+
+        TMPDIR="$(mktemp -d)"
+        chmod 700 "$TMPDIR"
+        trap 'rm -rf "$TMPDIR"' EXIT
+
+        HAS_PRIMARY=0
+        HAS_MANIFEST=0
+        ARGS=()
+
+        for FILE in manifest run_results; do
+          if [ -f "$TARGET_DIR/$FILE.json" ]; then
+            gzip -c "$TARGET_DIR/$FILE.json" > "$TMPDIR/$FILE.json.gz"
+            ARGS+=(-F "$FILE=@$TMPDIR/$FILE.json.gz")
+            HAS_PRIMARY=1
+            if [ "$FILE" = "manifest" ]; then
+              HAS_MANIFEST=1
+            fi
+          fi
+        done
+
+        if [ "$HAS_MANIFEST" -eq 1 ] && [ -f "$TARGET_DIR/catalog.json" ]; then
+          gzip -c "$TARGET_DIR/catalog.json" > "$TMPDIR/catalog.json.gz"
+          ARGS+=(-F "catalog=@$TMPDIR/catalog.json.gz")
+        fi
+
+        if [ "$HAS_PRIMARY" -eq 0 ]; then
+          echo "Error: No manifest.json or run_results.json found in $TARGET_DIR" >&2
+          exit 1
+        fi
+
+        CURL_FAIL_FLAG="--fail-with-body"
+        if ! curl --help all 2>/dev/null | grep -q -- "--fail-with-body"; then
+          CURL_FAIL_FLAG="-f"
+        fi
+
+        printf 'header = "X-API-Key: %s"\n' "$DBT_PULSE_API_KEY" | curl "$CURL_FAIL_FLAG" -sS \
+          --proto =https --proto-redir =https \
+          --max-time 60 \
+          -K - \
+          -X POST "${DBT_PULSE_URL%/}/v1/ingest" \
+          "${ARGS[@]}"
+        echo ""

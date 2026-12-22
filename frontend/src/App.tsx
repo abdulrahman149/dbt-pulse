@@ -20,14 +20,20 @@ import {
   DEMO_RUN_RESULTS,
   DEMO_RUNS,
   fetchCatalog,
+  fetchColumnLineage,
   fetchLineage,
   fetchNodeDetail,
   fetchRunDetail,
   fetchRuns,
+  getDemoColumnLineage,
+  getDemoNodeCllPayload,
   getDemoNodeRecentRuns,
   loadStoredConnection,
   saveStoredConnection,
   type CatalogItem,
+  type ColumnLineageModelStatus,
+  type ColumnLineageResponse,
+  type ColumnLineageSummaryItem,
   type NodeDetail,
   type NodeRunHistoryItem,
   type ProjectConnection,
@@ -58,11 +64,37 @@ function getInitialTheme(): ThemeMode {
   return "dark";
 }
 
+function getInitialUrlState(): {
+  tab: TabKey;
+  node: string | null;
+  col: string | null;
+  demo: boolean;
+} {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const rawTab = params.get("tab");
+    const node = params.get("node")?.trim() || null;
+    const col = params.get("col")?.trim() || null;
+    const demo = params.get("demo") === "1";
+    const validTabs: TabKey[] = ["overview", "catalog", "lineage", "runs"];
+    let tab: TabKey = "overview";
+    if (rawTab && validTabs.includes(rawTab as TabKey)) {
+      tab = rawTab as TabKey;
+    } else if (node || col) {
+      tab = "catalog";
+    }
+    return { tab, node, col, demo };
+  } catch {
+    return { tab: "overview", node: null, col: null, demo: false };
+  }
+}
+
 export default function App() {
-  const [tab, setTab] = useState<TabKey>("overview");
+  const initialUrl = useMemo(() => getInitialUrlState(), []);
+  const [tab, setTab] = useState<TabKey>(initialUrl.tab);
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
   const [connection, setConnection] = useState<ProjectConnection | null>(loadStoredConnection);
-  const [demoMode, setDemoMode] = useState(false);
+  const [demoMode, setDemoMode] = useState(initialUrl.demo);
   const [apiError, setApiError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [refreshNonce, setRefreshNonce] = useState(0);
@@ -85,11 +117,19 @@ export default function App() {
   const [liveFilteredCatalog, setLiveFilteredCatalog] = useState<CatalogItem[] | null>(null);
   const [query, setQuery] = useState("");
   const [typeFilter, setTypeFilter] = useState("");
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(initialUrl.node);
+  const [selectedColumn, setSelectedColumn] = useState<string | null>(initialUrl.col);
   const [liveNodeDetail, setLiveNodeDetail] = useState<{
     id: string;
     node: NodeDetail;
     recentRuns: NodeRunHistoryItem[];
+    columnLineageStatus: ColumnLineageModelStatus | null;
+    columnLineageSummary: Record<string, ColumnLineageSummaryItem>;
+  } | null>(null);
+  const [liveColumnLineage, setLiveColumnLineage] = useState<{
+    key: string;
+    data: ColumnLineageResponse | null;
+    error: string | null;
   } | null>(null);
   const [liveNodeDetailsCache, setLiveNodeDetailsCache] = useState<Record<string, NodeDetail>>({});
   const [lineageLoadedKey, setLineageLoadedKey] = useState<string | null>(null);
@@ -181,6 +221,8 @@ export default function App() {
     setLiveCatalog([]);
     setLiveRuns([]);
     setLiveNodeDetail(null);
+    setLiveColumnLineage(null);
+    setSelectedColumn(null);
     setLiveNodeDetailsCache({});
     setLineageLoadedKey(null);
     setLineageErrorKey(null);
@@ -196,6 +238,8 @@ export default function App() {
     setLiveCatalog([]);
     setLiveRuns([]);
     setLiveNodeDetail(null);
+    setLiveColumnLineage(null);
+    setSelectedColumn(null);
     setLiveNodeDetailsCache({});
     setLineageLoadedKey(null);
     setLineageErrorKey(null);
@@ -275,6 +319,8 @@ export default function App() {
           id: effectiveSelectedId,
           node: res.node,
           recentRuns: res.recent_runs || [],
+          columnLineageStatus: res.column_lineage_status ?? null,
+          columnLineageSummary: res.column_lineage_summary ?? {},
         });
         setLiveNodeDetailsCache((prev) => ({
           ...prev,
@@ -289,6 +335,75 @@ export default function App() {
       cancelled = true;
     };
   }, [effectiveSelectedId, demoMode, connection, refreshNonce]);
+
+  // Fetch multi-hop column lineage when a column is selected
+  const activeCllKey =
+    effectiveSelectedId && selectedColumn
+      ? `${effectiveSelectedId}::${selectedColumn.toLowerCase()}::${refreshNonce}`
+      : null;
+
+  useEffect(() => {
+    if (demoMode || !connection || !effectiveSelectedId || !selectedColumn || !activeCllKey) {
+      return;
+    }
+    let cancelled = false;
+
+    fetchColumnLineage(
+      connection.projectId,
+      connection.apiKey,
+      effectiveSelectedId,
+      selectedColumn
+    )
+      .then((data) => {
+        if (!cancelled) {
+          setLiveColumnLineage({ key: activeCllKey, data, error: null });
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setLiveColumnLineage({
+            key: activeCllKey,
+            data: null,
+            error: err instanceof Error ? err.message : "Failed to load column lineage.",
+          });
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [demoMode, connection, effectiveSelectedId, selectedColumn, activeCllKey]);
+
+  // Keep URL query parameters synchronized for shareable deep links
+  useEffect(() => {
+    try {
+      const url = new URL(window.location.href);
+      if (tab === "overview") {
+        url.searchParams.delete("tab");
+      } else {
+        url.searchParams.set("tab", tab);
+      }
+      if (tab === "catalog" && effectiveSelectedId) {
+        url.searchParams.set("node", effectiveSelectedId);
+        if (selectedColumn) {
+          url.searchParams.set("col", selectedColumn);
+        } else {
+          url.searchParams.delete("col");
+        }
+      } else {
+        url.searchParams.delete("node");
+        url.searchParams.delete("col");
+      }
+      if (demoMode) {
+        url.searchParams.set("demo", "1");
+      } else {
+        url.searchParams.delete("demo");
+      }
+      window.history.replaceState({}, "", url.toString());
+    } catch {
+      // ignore history errors in restricted frames
+    }
+  }, [tab, effectiveSelectedId, selectedColumn, demoMode]);
 
   // Fetch selected run detail when live
   useEffect(() => {
@@ -380,6 +495,46 @@ export default function App() {
     return [];
   }, [effectiveSelectedId, demoMode, liveNodeDetail]);
 
+  const demoNodeCll = useMemo(() => {
+    if (!demoMode || !effectiveSelectedId) return null;
+    return getDemoNodeCllPayload(effectiveSelectedId);
+  }, [demoMode, effectiveSelectedId]);
+
+  const columnLineageStatus = useMemo(() => {
+    if (!effectiveSelectedId) return null;
+    if (demoMode) return demoNodeCll?.column_lineage_status ?? null;
+    if (liveNodeDetail?.id === effectiveSelectedId) {
+      return liveNodeDetail.columnLineageStatus;
+    }
+    return null;
+  }, [effectiveSelectedId, demoMode, demoNodeCll, liveNodeDetail]);
+
+  const columnLineageSummary = useMemo(() => {
+    if (!effectiveSelectedId) return {};
+    if (demoMode) return demoNodeCll?.column_lineage_summary ?? {};
+    if (liveNodeDetail?.id === effectiveSelectedId) {
+      return liveNodeDetail.columnLineageSummary;
+    }
+    return {};
+  }, [effectiveSelectedId, demoMode, demoNodeCll, liveNodeDetail]);
+
+  const columnLineageData = useMemo(() => {
+    if (!effectiveSelectedId || !selectedColumn) return null;
+    if (demoMode) return getDemoColumnLineage(effectiveSelectedId, selectedColumn);
+    if (liveColumnLineage?.key === activeCllKey) return liveColumnLineage.data;
+    return null;
+  }, [effectiveSelectedId, selectedColumn, demoMode, liveColumnLineage, activeCllKey]);
+
+  const loadingColumnLineage =
+    !demoMode &&
+    Boolean(activeCllKey) &&
+    liveColumnLineage?.key !== activeCllKey;
+
+  const columnLineageError =
+    !demoMode && liveColumnLineage?.key === activeCllKey
+      ? liveColumnLineage.error
+      : null;
+
   const runResults = useMemo(() => {
     if (!effectiveSelectedRunId) return [];
     if (demoMode) return DEMO_RUN_RESULTS[effectiveSelectedRunId] || [];
@@ -425,10 +580,61 @@ export default function App() {
   const needsAuthBanner = !demoMode && !connection;
   const hasBanner = Boolean(apiError || demoMode || needsAuthBanner);
 
-  const handleInspectNode = (uniqueId: string) => {
+  const handleSelectCatalogNode = useCallback((uniqueId: string) => {
     setSelectedId(uniqueId);
+    setSelectedColumn(null);
+  }, []);
+
+  const handleInspectNode = useCallback((uniqueId: string) => {
+    setSelectedId(uniqueId);
+    setSelectedColumn(null);
     setTab("catalog");
-  };
+  }, []);
+
+  const handleInspectColumn = useCallback((uniqueId: string, columnName: string) => {
+    setSelectedId(uniqueId);
+    setSelectedColumn(columnName);
+    setTab("catalog");
+  }, []);
+
+  const handleFocusLineageNode = useCallback(
+    (uniqueId: string) => {
+      if (demoMode || !connection) return;
+      const cached = liveNodeDetailsCache[uniqueId];
+      if (cached && Object.keys(cached.columns || {}).length > 0) return;
+      fetchNodeDetail(connection.projectId, connection.apiKey, uniqueId)
+        .then((res) => {
+          setLiveNodeDetailsCache((prev) => ({
+            ...prev,
+            [res.node.unique_id]: res.node,
+          }));
+        })
+        .catch(() => {
+          // ignore transient error
+        });
+    },
+    [demoMode, connection, liveNodeDetailsCache]
+  );
+
+  const buildDeepLinkUrl = useCallback(
+    (nodeId: string, columnName: string) => {
+      try {
+        const url = new URL(window.location.href);
+        url.searchParams.set("tab", "catalog");
+        url.searchParams.set("node", nodeId);
+        url.searchParams.set("col", columnName);
+        if (demoMode) {
+          url.searchParams.set("demo", "1");
+        } else {
+          url.searchParams.delete("demo");
+        }
+        return url.toString();
+      } catch {
+        return `?tab=catalog&node=${encodeURIComponent(nodeId)}&col=${encodeURIComponent(columnName)}`;
+      }
+    },
+    [demoMode]
+  );
 
   const handleInspectRun = (runId: string) => {
     setSelectedRunId(runId);
@@ -656,9 +862,18 @@ export default function App() {
           typeFilter={typeFilter}
           onTypeFilterChange={setTypeFilter}
           selectedId={effectiveSelectedId}
-          onSelectId={setSelectedId}
+          onSelectId={handleSelectCatalogNode}
           nodeDetail={nodeDetail}
           nodeRecentRuns={nodeRecentRuns}
+          columnLineageStatus={columnLineageStatus}
+          columnLineageSummary={columnLineageSummary}
+          selectedColumn={selectedColumn}
+          onSelectColumn={setSelectedColumn}
+          onSelectColumnTarget={handleInspectColumn}
+          columnLineageData={columnLineageData}
+          loadingColumnLineage={loadingColumnLineage}
+          columnLineageError={columnLineageError}
+          buildDeepLinkUrl={buildDeepLinkUrl}
           loadingDetail={loadingNodeDetail}
           latestStatusByNode={latestStatusByNode}
           hasBanner={hasBanner}
@@ -683,6 +898,8 @@ export default function App() {
             latestStatusByNode={latestStatusByNode}
             hasBanner={hasBanner}
             onOpenInCatalog={handleInspectNode}
+            onInspectColumn={handleInspectColumn}
+            onFocusNode={handleFocusLineageNode}
           />
         </Suspense>
       )}

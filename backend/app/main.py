@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import secrets
 import uuid
@@ -22,7 +23,17 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
 from app.alerts import send_slack_failure_alert
-from app.db import PoolExhaustedError, check_db_health, close_db_pool, get_db
+from app.column_lineage import (
+    ProjectColumnLineageResult,
+    extract_project_column_lineage,
+)
+from app.db import (
+    PoolExhaustedError,
+    check_db_health,
+    close_db_pool,
+    ensure_v02_schema,
+    get_db,
+)
 from app.parser import (
     InvalidArtifactError,
     PayloadTooLargeError,
@@ -49,6 +60,9 @@ ENABLE_DOCS = os.getenv("ENABLE_DOCS", "false").lower() in {"1", "true", "yes"}
 ENABLE_HSTS = os.getenv("ENABLE_HSTS", "false").lower() in {"1", "true", "yes"}
 
 
+logger = logging.getLogger(__name__)
+
+
 def _get_cors_origins() -> list[str]:
     raw = os.getenv("CORS_ORIGINS", "http://localhost:3000,http://localhost:5173")
     return [origin.strip() for origin in raw.split(",") if origin.strip()]
@@ -56,13 +70,17 @@ def _get_cors_origins() -> list[str]:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    try:
+        ensure_v02_schema()
+    except Exception as exc:
+        logger.warning("Skipping v0.2 startup schema check (DB not ready): %s", exc)
     yield
     close_db_pool()
 
 
 app = FastAPI(
     title="dbt-pulse API",
-    version="0.1.0",
+    version="0.2.0",
     lifespan=lifespan,
     docs_url="/docs" if ENABLE_DOCS else None,
     redoc_url="/redoc" if ENABLE_DOCS else None,
@@ -339,16 +357,22 @@ def _parse_and_store_artifacts(
     catalog_bytes: bytes | None,
     rr_bytes: bytes | None,
     prune: bool,
-) -> tuple[int, str | None, int, dict | None, list[dict]]:
+) -> tuple[int, str | None, int, dict | None, list[dict], int, int]:
     """Parse uploaded artifacts and persist them inside a single DB transaction (runs in threadpool)."""
     nodes: list[dict] = []
     run_summary: dict | None = None
     node_results: list[dict] = []
+    cll_result: ProjectColumnLineageResult | None = None
 
     if manifest_bytes is not None:
         manifest_data = load_json_bytes(manifest_bytes)
         catalog_data = load_json_bytes(catalog_bytes) if catalog_bytes is not None else None
         nodes = parse_manifest(manifest_data, catalog_data)
+        try:
+            cll_result = extract_project_column_lineage(manifest_data, catalog_data)
+        except Exception as exc:
+            logger.warning("Column lineage extraction failed unexpectedly: %s", exc)
+            cll_result = None
 
     if rr_bytes is not None:
         rr_data = load_json_bytes(rr_bytes)
@@ -356,6 +380,8 @@ def _parse_and_store_artifacts(
 
     nodes_upserted = 0
     results_inserted = 0
+    cll_edges_inserted = 0
+    cll_warnings_count = 0
     run_id: str | None = None
 
     with get_db() as conn:
@@ -411,6 +437,98 @@ def _parse_and_store_artifacts(
                     (project_id, active_ids),
                 )
             nodes_upserted = len(nodes)
+
+        # 1b. Cleanly replace column-level lineage edges & statuses in the same transaction
+        if manifest_bytes is not None and cll_result is not None:
+            if prune:
+                conn.execute(
+                    "DELETE FROM column_lineage_edges WHERE project_id = %s",
+                    (project_id,),
+                )
+                conn.execute(
+                    "DELETE FROM column_lineage_status WHERE project_id = %s",
+                    (project_id,),
+                )
+            else:
+                target_ids = sorted(
+                    {st.unique_id for st in cll_result.statuses}
+                    | {e.target_node_id for e in cll_result.edges}
+                )
+                if target_ids:
+                    conn.execute(
+                        """
+                        DELETE FROM column_lineage_edges
+                        WHERE project_id = %s AND target_node_id = ANY(%s)
+                        """,
+                        (project_id, target_ids),
+                    )
+                    conn.execute(
+                        """
+                        DELETE FROM column_lineage_status
+                        WHERE project_id = %s AND unique_id = ANY(%s)
+                        """,
+                        (project_id, target_ids),
+                    )
+
+            if cll_result.edges:
+                with conn.cursor() as cur:
+                    cur.executemany(
+                        """
+                        INSERT INTO column_lineage_edges (
+                            project_id, source_node_id, source_column,
+                            target_node_id, target_column,
+                            transformation_type, expression
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        [
+                            (
+                                project_id,
+                                e.source_node_id,
+                                e.source_column,
+                                e.target_node_id,
+                                e.target_column,
+                                e.transformation_type,
+                                e.expression,
+                            )
+                            for e in cll_result.edges
+                        ],
+                    )
+                cll_edges_inserted = len(cll_result.edges)
+
+            if cll_result.statuses:
+                with conn.cursor() as cur:
+                    cur.executemany(
+                        """
+                        INSERT INTO column_lineage_status (
+                            project_id, unique_id, dialect, status,
+                            warning_code, warning_message, column_warnings, updated_at
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, NOW())
+                        ON CONFLICT (project_id, unique_id) DO UPDATE SET
+                            dialect = EXCLUDED.dialect,
+                            status = EXCLUDED.status,
+                            warning_code = EXCLUDED.warning_code,
+                            warning_message = EXCLUDED.warning_message,
+                            column_warnings = EXCLUDED.column_warnings,
+                            updated_at = NOW()
+                        """,
+                        [
+                            (
+                                project_id,
+                                st.unique_id,
+                                st.dialect,
+                                st.status,
+                                st.warning_code,
+                                st.warning_message,
+                                json.dumps(st.column_warnings),
+                            )
+                            for st in cll_result.statuses
+                        ],
+                    )
+                cll_warnings_count = sum(
+                    1 for st in cll_result.statuses if st.status != "complete"
+                )
 
         # 2. Ingest run_results.json
         if run_summary:
@@ -468,7 +586,15 @@ def _parse_and_store_artifacts(
 
         conn.commit()
 
-    return nodes_upserted, run_id, results_inserted, run_summary, node_results
+    return (
+        nodes_upserted,
+        run_id,
+        results_inserted,
+        run_summary,
+        node_results,
+        cll_edges_inserted,
+        cll_warnings_count,
+    )
 
 
 @app.post(
@@ -503,15 +629,21 @@ async def ingest_artifacts(
     rr_bytes = await read_upload_bounded(run_results) if run_results else None
 
     try:
-        nodes_upserted, run_id, results_inserted, run_summary, node_results = (
-            await run_in_threadpool(
-                _parse_and_store_artifacts,
-                project["id"],
-                manifest_bytes,
-                catalog_bytes,
-                rr_bytes,
-                prune,
-            )
+        (
+            nodes_upserted,
+            run_id,
+            results_inserted,
+            run_summary,
+            node_results,
+            cll_edges_inserted,
+            cll_warnings_count,
+        ) = await run_in_threadpool(
+            _parse_and_store_artifacts,
+            project["id"],
+            manifest_bytes,
+            catalog_bytes,
+            rr_bytes,
+            prune,
         )
     except PayloadTooLargeError as exc:
         raise HTTPException(status_code=413, detail=str(exc)) from exc
@@ -535,4 +667,6 @@ async def ingest_artifacts(
         "nodes_upserted": nodes_upserted,
         "run_id": run_id,
         "results_inserted": results_inserted,
+        "column_lineage_edges": cll_edges_inserted,
+        "column_lineage_warnings": cll_warnings_count,
     }

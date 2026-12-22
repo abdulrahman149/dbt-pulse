@@ -216,7 +216,11 @@ function IngestModalInner({
               }}
             >
               <CheckCircle2 size={14} />
-              Synced {result.nodes_upserted} nodes and {result.results_inserted} run results.
+              Synced {result.nodes_upserted} nodes
+              {typeof result.column_lineage_edges === "number"
+                ? `, ${result.column_lineage_edges} column edges`
+                : ""}
+              , and {result.results_inserted} run results.
             </div>
           )}
 

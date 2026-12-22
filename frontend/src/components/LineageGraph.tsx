@@ -16,6 +16,7 @@ import {
   ArrowUpLeft,
   Box,
   Camera,
+  Columns3,
   Database,
   FlaskConical,
   Maximize2,
@@ -197,6 +198,8 @@ interface LineageGraphProps {
   nodeLookup?: Record<string, { resource_type: string; schema_name: string | null }>;
   statusLookup?: Record<string, string>;
   onSelectNode: (uniqueId: string) => void;
+  columnCount?: number;
+  onInspectColumns?: () => void;
 }
 
 export function LineageGraph({
@@ -209,6 +212,8 @@ export function LineageGraph({
   nodeLookup = {},
   statusLookup = {},
   onSelectNode,
+  columnCount = 0,
+  onInspectColumns,
 }: LineageGraphProps) {
   const [expanded, setExpanded] = useState(false);
 
@@ -331,14 +336,27 @@ export function LineageGraph({
           </span>
           <span style={{ color: "var(--text-muted)" }}>Click any node to jump</span>
         </div>
-        <button
-          type="button"
-          className="btn btn-sm btn-ghost"
-          onClick={() => setExpanded((e) => !e)}
-        >
-          {expanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-          {expanded ? "Compact" : "Expand"}
-        </button>
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          {onInspectColumns && columnCount > 0 && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={onInspectColumns}
+              title="Open column-level lineage for this node"
+            >
+              <Columns3 size={12} color="var(--accent)" />
+              Column Lineage ({columnCount})
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            onClick={() => setExpanded((e) => !e)}
+          >
+            {expanded ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+            {expanded ? "Compact" : "Expand"}
+          </button>
+        </div>
       </div>
 
       <div style={{ height: expanded ? 460 : 285, transition: "height 0.2s ease" }}>

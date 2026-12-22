@@ -3,3 +3,4 @@ uvicorn[standard]==0.56.0
 psycopg[binary]==3.3.9
 python-multipart==0.0.34
 python-dotenv==1.2.4
+sqlglot[c]==30.41.0

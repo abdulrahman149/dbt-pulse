@@ -147,3 +147,61 @@ def check_db_health() -> bool:
 
 def close_db_pool() -> None:
     _pool.close_all()
+
+
+_V02_MIGRATION_STATEMENTS = (
+    """
+    CREATE TABLE IF NOT EXISTS column_lineage_edges (
+        id BIGSERIAL PRIMARY KEY,
+        project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        source_node_id TEXT,
+        source_column TEXT,
+        target_node_id TEXT NOT NULL,
+        target_column TEXT NOT NULL,
+        transformation_type TEXT NOT NULL CHECK (
+            transformation_type IN ('passthrough', 'renamed', 'derived', 'source', 'unknown')
+        ),
+        expression TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        CHECK ((source_node_id IS NULL) = (source_column IS NULL))
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_cll_edges_target
+        ON column_lineage_edges (project_id, target_node_id, lower(target_column))
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_cll_edges_source
+        ON column_lineage_edges (project_id, source_node_id, lower(source_column))
+        WHERE source_node_id IS NOT NULL
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_cll_edges_project_target_node
+        ON column_lineage_edges (project_id, target_node_id)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS column_lineage_status (
+        project_id UUID NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        unique_id TEXT NOT NULL,
+        dialect TEXT,
+        status TEXT NOT NULL CHECK (status IN ('complete', 'partial', 'skipped', 'failed')),
+        warning_code TEXT,
+        warning_message TEXT,
+        column_warnings JSONB NOT NULL DEFAULT '{}'::jsonb,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (project_id, unique_id)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_cll_status_project_status
+        ON column_lineage_status (project_id, status)
+    """,
+)
+
+
+def ensure_v02_schema() -> None:
+    """Idempotently create v0.2 column-lineage tables and indexes on existing databases."""
+    with get_db() as conn:
+        for stmt in _V02_MIGRATION_STATEMENTS:
+            conn.execute(stmt)
+        conn.commit()

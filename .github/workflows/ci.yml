@@ -27,7 +27,7 @@ jobs:
         run: pip install -r backend/requirements.txt
 
       - name: Run unit & security tests
-        run: python -m unittest backend/test_security.py -v
+        run: python -m unittest backend/test_security.py backend/test_column_lineage.py -v
 
   frontend:
     name: Frontend Lint & Build

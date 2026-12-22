@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import {
   Activity,
+  AlertTriangle,
   ArrowDownRight,
   ArrowUpLeft,
   Check,
@@ -9,23 +10,39 @@ import {
   Columns3,
   Copy,
   Database,
+  FileCode2,
   GitBranch,
+  GitFork,
   Rows3,
   Search,
+  Sparkles,
   Terminal,
   X,
 } from "lucide-react";
-import type { CatalogItem, NodeDetail, NodeRunHistoryItem } from "../api";
+import type {
+  CatalogItem,
+  ColumnLineageModelStatus,
+  ColumnLineageResponse,
+  ColumnLineageSummaryItem,
+  NodeColumnMeta,
+  NodeDetail,
+  NodeRunHistoryItem,
+} from "../api";
 import {
   buildSafeDbtSelectCommand,
+  buildSchemaYmlSnippet,
   formatDuration,
   formatNumber,
   formatRelativeTime,
   formatTimestamp,
+  getLineageStatusMeta,
   getResourceMeta,
   getStatusMeta,
+  getTransformationMeta,
+  shortNodeName,
 } from "../utils/format";
 import { ExecutionBar } from "./Charts";
+import { ColumnLineagePanel } from "./ColumnLineagePanel";
 import { LineageGraph, ResourceIcon } from "./LineageGraph";
 import { SqlViewer } from "./SqlViewer";
 
@@ -40,6 +57,15 @@ interface CatalogViewProps {
   onSelectId: (id: string) => void;
   nodeDetail: NodeDetail | null;
   nodeRecentRuns: NodeRunHistoryItem[];
+  columnLineageStatus: ColumnLineageModelStatus | null;
+  columnLineageSummary: Record<string, ColumnLineageSummaryItem>;
+  selectedColumn: string | null;
+  onSelectColumn: (col: string | null) => void;
+  onSelectColumnTarget: (nodeId: string, col: string) => void;
+  columnLineageData: ColumnLineageResponse | null;
+  loadingColumnLineage: boolean;
+  columnLineageError: string | null;
+  buildDeepLinkUrl: (nodeId: string, col: string) => string;
   loadingDetail: boolean;
   latestStatusByNode: Record<string, string>;
   hasBanner: boolean;
@@ -59,6 +85,15 @@ export function CatalogView({
   onSelectId,
   nodeDetail,
   nodeRecentRuns,
+  columnLineageStatus,
+  columnLineageSummary,
+  selectedColumn,
+  onSelectColumn,
+  onSelectColumnTarget,
+  columnLineageData,
+  loadingColumnLineage,
+  columnLineageError,
+  buildDeepLinkUrl,
   loadingDetail,
   latestStatusByNode,
   hasBanner,
@@ -105,24 +140,60 @@ export function CatalogView({
     }
   };
 
+  const mergedColumns = useMemo(() => {
+    const map: Record<string, NodeColumnMeta> = {};
+    const lowerSeen = new Set<string>();
+    if (nodeDetail?.columns) {
+      for (const [k, v] of Object.entries(nodeDetail.columns)) {
+        map[k] = v;
+        lowerSeen.add(k.toLowerCase());
+      }
+    }
+    for (const colName of Object.keys(columnLineageSummary || {})) {
+      if (!lowerSeen.has(colName.toLowerCase())) {
+        map[colName] = { name: colName };
+        lowerSeen.add(colName.toLowerCase());
+      }
+    }
+    return map;
+  }, [nodeDetail, columnLineageSummary]);
+
+  const summaryByLower = useMemo(() => {
+    const out: Record<string, ColumnLineageSummaryItem> = {};
+    for (const [k, v] of Object.entries(columnLineageSummary || {})) {
+      out[k.toLowerCase()] = v;
+    }
+    return out;
+  }, [columnLineageSummary]);
+
   const columnsEntries = useMemo(() => {
-    if (!nodeDetail?.columns) return [];
-    const entries = Object.entries(nodeDetail.columns);
+    const entries = Object.entries(mergedColumns);
     if (!columnSearch.trim()) return entries;
     const needle = columnSearch.toLowerCase();
-    return entries.filter(
-      ([colName, meta]) =>
+    return entries.filter(([colName, meta]) => {
+      const cll = summaryByLower[colName.toLowerCase()];
+      return (
         colName.toLowerCase().includes(needle) ||
         (meta.type || "").toLowerCase().includes(needle) ||
-        (meta.description || "").toLowerCase().includes(needle)
-    );
-  }, [nodeDetail, columnSearch]);
+        (meta.description || "").toLowerCase().includes(needle) ||
+        (cll?.inherited_description || "").toLowerCase().includes(needle) ||
+        (cll?.transformation_type || "").toLowerCase().includes(needle)
+      );
+    });
+  }, [mergedColumns, summaryByLower, columnSearch]);
 
-  const totalCols = nodeDetail ? Object.keys(nodeDetail.columns || {}).length : 0;
-  const documentedCols = nodeDetail
-    ? Object.values(nodeDetail.columns || {}).filter((c) => c.description?.trim()).length
-    : 0;
+  const totalCols = Object.keys(mergedColumns).length;
+  const documentedCols = Object.values(mergedColumns).filter((c) => c.description?.trim()).length;
   const colDocPct = totalCols > 0 ? Math.round((documentedCols / totalCols) * 100) : 0;
+
+  const hasPartialCllWarning = Boolean(
+    columnLineageStatus &&
+      columnLineageStatus.status !== "complete" &&
+      columnLineageStatus.warning_message
+  );
+  const cllStatusMeta = columnLineageStatus
+    ? getLineageStatusMeta(columnLineageStatus.status)
+    : null;
 
   const latestNodeRun = nodeRecentRuns[0] || null;
   const maxNodeRunTime = Math.max(...nodeRecentRuns.map((r) => r.execution_time || 0.1), 0.1);
@@ -331,6 +402,20 @@ export function CatalogView({
                           </span>
                         );
                       })()}
+                    {hasPartialCllWarning && cllStatusMeta && (
+                      <span
+                        className="badge"
+                        title={columnLineageStatus?.warning_message || undefined}
+                        style={{
+                          background: cllStatusMeta.bg,
+                          borderColor: cllStatusMeta.border,
+                          color: cllStatusMeta.color,
+                        }}
+                      >
+                        <AlertTriangle size={11} />
+                        {cllStatusMeta.label}
+                      </span>
+                    )}
                   </div>
 
                   <p
@@ -497,8 +582,28 @@ export function CatalogView({
                     nodeLookup={nodeLookup}
                     statusLookup={latestStatusByNode}
                     onSelectNode={onSelectId}
+                    columnCount={totalCols}
+                    onInspectColumns={() => {
+                      setInspectorTab("columns");
+                      const firstCol = Object.keys(mergedColumns)[0];
+                      if (firstCol && !selectedColumn) {
+                        onSelectColumn(firstCol);
+                      }
+                    }}
                   />
                 </section>
+              )}
+
+              {selectedColumn && (inspectorTab === "all" || inspectorTab === "columns") && (
+                <ColumnLineagePanel
+                  data={columnLineageData}
+                  loading={loadingColumnLineage}
+                  error={columnLineageError}
+                  selectedColumn={selectedColumn}
+                  onSelectColumnTarget={onSelectColumnTarget}
+                  onClose={() => onSelectColumn(null)}
+                  buildDeepLinkUrl={buildDeepLinkUrl}
+                />
               )}
 
               {(inspectorTab === "all" || inspectorTab === "columns") && (
@@ -508,6 +613,18 @@ export function CatalogView({
                       <Columns3 size={14} color="var(--ok)" />
                       Columns
                       <span className="nav-count">{totalCols}</span>
+                      {totalCols > 0 && (
+                        <span
+                          style={{
+                            fontSize: 11.5,
+                            fontWeight: 400,
+                            color: "var(--text-muted)",
+                            marginLeft: 4,
+                          }}
+                        >
+                          · Click any column for lineage
+                        </span>
+                      )}
                     </h3>
                     <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
                       {totalCols > 0 && (
@@ -546,12 +663,44 @@ export function CatalogView({
                     </div>
                   </div>
 
+                  {hasPartialCllWarning && columnLineageStatus && (
+                    <div className="cll-warning-banner">
+                      <AlertTriangle
+                        size={14}
+                        color="var(--warn)"
+                        style={{ flexShrink: 0, marginTop: 1 }}
+                      />
+                      <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                          <strong style={{ fontSize: 12, color: "var(--text-primary)" }}>
+                            {cllStatusMeta?.label || "Partial Lineage"}
+                          </strong>
+                          {columnLineageStatus.warning_code && (
+                            <span className="code-chip" style={{ fontSize: 10.5 }}>
+                              {columnLineageStatus.warning_code}
+                            </span>
+                          )}
+                          {columnLineageStatus.dialect && (
+                            <span className="code-chip" style={{ fontSize: 10.5 }}>
+                              {columnLineageStatus.dialect}
+                            </span>
+                          )}
+                        </div>
+                        <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                          {columnLineageStatus.warning_message}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+
                   {columnsEntries.length === 0 ? (
                     <div className="empty-state" style={{ padding: "26px 16px" }}>
                       <Columns3 size={18} color="var(--text-muted)" />
                       <div style={{ fontSize: 13 }}>
                         {totalCols === 0
-                          ? "No column metadata yet. Include catalog.json when uploading artifacts to populate types."
+                          ? hasPartialCllWarning
+                            ? "No columns extracted — see the column-lineage warning above."
+                            : "No column metadata yet. Include catalog.json when uploading artifacts to populate types."
                           : "No columns match that filter."}
                       </div>
                     </div>
@@ -560,35 +709,179 @@ export function CatalogView({
                       <table className="data-table">
                         <thead>
                           <tr>
-                            <th style={{ width: "26%" }}>Column</th>
-                            <th style={{ width: "18%" }}>Type</th>
+                            <th style={{ width: "22%" }}>Column</th>
+                            <th style={{ width: "14%" }}>Type</th>
+                            <th style={{ width: "20%" }}>Lineage</th>
                             <th>Description</th>
                           </tr>
                         </thead>
                         <tbody>
-                          {columnsEntries.map(([colName, meta]) => (
-                            <tr key={colName}>
-                              <td className="mono" style={{ color: "var(--text-primary)", fontWeight: 500 }}>
-                                {colName}
-                              </td>
-                              <td>
-                                {meta.type ? (
-                                  <span className="code-chip">{meta.type}</span>
-                                ) : (
-                                  <span style={{ color: "var(--text-muted)" }}>—</span>
-                                )}
-                              </td>
-                              <td
-                                style={{
-                                  color: meta.description
-                                    ? "var(--text-secondary)"
-                                    : "var(--text-muted)",
-                                }}
+                          {columnsEntries.map(([colName, meta]) => {
+                            const cll = summaryByLower[colName.toLowerCase()];
+                            const tm = cll
+                              ? getTransformationMeta(cll.transformation_type)
+                              : null;
+                            const isColSelected =
+                              selectedColumn?.toLowerCase() === colName.toLowerCase();
+                            const ownDesc = meta.description?.trim() || "";
+                            const yamlKey = `yml-${colName}`;
+
+                            return (
+                              <tr
+                                key={colName}
+                                className={`col-row-clickable ${isColSelected ? "col-row-active" : ""}`}
+                                onClick={() =>
+                                  onSelectColumn(isColSelected ? null : colName)
+                                }
                               >
-                                {meta.description || "—"}
-                              </td>
-                            </tr>
-                          ))}
+                                <td
+                                  className="mono"
+                                  style={{ color: "var(--text-primary)", fontWeight: 500 }}
+                                >
+                                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                    <GitFork
+                                      size={12}
+                                      color={
+                                        isColSelected ? "var(--accent)" : "var(--text-muted)"
+                                      }
+                                      style={{ flexShrink: 0 }}
+                                    />
+                                    <span>{colName}</span>
+                                    {cll?.warning && (
+                                      <span
+                                        title={cll.warning.message}
+                                        style={{ display: "inline-flex", color: "var(--warn)" }}
+                                      >
+                                        <AlertTriangle size={12} />
+                                      </span>
+                                    )}
+                                  </div>
+                                </td>
+                                <td>
+                                  {meta.type ? (
+                                    <span className="code-chip">{meta.type}</span>
+                                  ) : (
+                                    <span style={{ color: "var(--text-muted)" }}>—</span>
+                                  )}
+                                </td>
+                                <td>
+                                  {tm && cll ? (
+                                    <div
+                                      style={{
+                                        display: "flex",
+                                        alignItems: "center",
+                                        gap: 6,
+                                        flexWrap: "wrap",
+                                      }}
+                                    >
+                                      <span
+                                        className="badge"
+                                        style={{
+                                          background: tm.bg,
+                                          borderColor: tm.border,
+                                          color: tm.color,
+                                          fontSize: 10.5,
+                                          padding: "1px 6px",
+                                        }}
+                                      >
+                                        {tm.label}
+                                      </span>
+                                      <span
+                                        className="mono"
+                                        style={{ fontSize: 10.5, color: "var(--text-muted)" }}
+                                        title="1-hop upstream / downstream column count"
+                                      >
+                                        ↑{cll.upstream_count} ↓{cll.downstream_count}
+                                      </span>
+                                    </div>
+                                  ) : (
+                                    <span style={{ color: "var(--text-muted)", fontSize: 12 }}>
+                                      —
+                                    </span>
+                                  )}
+                                </td>
+                                <td
+                                  style={{
+                                    color: ownDesc
+                                      ? "var(--text-secondary)"
+                                      : "var(--text-muted)",
+                                  }}
+                                >
+                                  {ownDesc ? (
+                                    ownDesc
+                                  ) : cll?.inherited_description &&
+                                    cll.inherited_from_node &&
+                                    cll.inherited_from_column ? (
+                                    <div
+                                      style={{
+                                        display: "flex",
+                                        flexDirection: "column",
+                                        gap: 4,
+                                      }}
+                                    >
+                                      <div
+                                        style={{
+                                          display: "flex",
+                                          alignItems: "center",
+                                          justifyContent: "space-between",
+                                          gap: 8,
+                                          flexWrap: "wrap",
+                                        }}
+                                      >
+                                        <span
+                                          style={{
+                                            display: "inline-flex",
+                                            alignItems: "center",
+                                            gap: 5,
+                                            fontSize: 11,
+                                            fontWeight: 600,
+                                            color: "var(--info)",
+                                          }}
+                                        >
+                                          <Sparkles size={11} />
+                                          Inherited from{" "}
+                                          <span className="mono">
+                                            {cll.inherited_from_node_name ||
+                                              shortNodeName(cll.inherited_from_node)}
+                                            .{cll.inherited_from_column}
+                                          </span>
+                                        </span>
+                                        <button
+                                          type="button"
+                                          className="btn btn-sm"
+                                          style={{ padding: "2px 7px", fontSize: 11 }}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            void copyText(
+                                              yamlKey,
+                                              buildSchemaYmlSnippet(
+                                                nodeDetail.name,
+                                                colName,
+                                                cll.inherited_description || ""
+                                              )
+                                            );
+                                          }}
+                                          title="Copy dbt schema.yml snippet with inherited description"
+                                        >
+                                          {copiedKey === yamlKey ? (
+                                            <Check size={11} color="var(--ok)" />
+                                          ) : (
+                                            <FileCode2 size={11} color="var(--accent)" />
+                                          )}
+                                          {copiedKey === yamlKey ? "Copied YAML" : "Copy schema.yml"}
+                                        </button>
+                                      </div>
+                                      <span style={{ color: "var(--text-secondary)" }}>
+                                        {cll.inherited_description}
+                                      </span>
+                                    </div>
+                                  ) : (
+                                    "—"
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>

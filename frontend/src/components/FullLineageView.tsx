@@ -37,6 +37,8 @@ interface FullLineageViewProps {
   latestStatusByNode: Record<string, string>;
   hasBanner: boolean;
   onOpenInCatalog: (uniqueId: string) => void;
+  onInspectColumn?: (uniqueId: string, columnName: string) => void;
+  onFocusNode?: (uniqueId: string) => void;
 }
 
 function collectConnectedSet(
@@ -79,11 +81,20 @@ export function FullLineageView({
   latestStatusByNode,
   hasBanner,
   onOpenInCatalog,
+  onInspectColumn,
+  onFocusNode,
 }: FullLineageViewProps) {
   const [search, setSearch] = useState("");
   const [typeFilter, setTypeFilter] = useState<string>("");
   const [focusedId, setFocusedId] = useState<string | null>(null);
   const [showStatusOverlay, setShowStatusOverlay] = useState(true);
+
+  const handleFocusNode = (id: string | null) => {
+    setFocusedId(id);
+    if (id && onFocusNode) {
+      onFocusNode(id);
+    }
+  };
 
   const { nodes, edges, parentsMap, childrenMap } = useMemo(() => {
     const pMap: Record<string, string[]> = {};
@@ -336,8 +347,10 @@ export function FullLineageView({
           fitView
           fitViewOptions={{ padding: 0.22 }}
           proOptions={{ hideAttribution: true }}
-          onNodeClick={(_, node) => setFocusedId((prev) => (prev === node.id ? null : node.id))}
-          onPaneClick={() => setFocusedId(null)}
+          onNodeClick={(_, node) =>
+            handleFocusNode(focusedId === node.id ? null : node.id)
+          }
+          onPaneClick={() => handleFocusNode(null)}
         >
           <Background color="var(--dot-grid)" gap={22} size={1.2} />
           <Controls showInteractive={false} />
@@ -445,7 +458,7 @@ export function FullLineageView({
                       type="button"
                       className="list-item"
                       style={{ padding: "7px 10px", background: "var(--bg-surface-2)" }}
-                      onClick={() => setFocusedId(pid)}
+                      onClick={() => handleFocusNode(pid)}
                     >
                       <span style={{ fontSize: 12.5, fontWeight: 500 }}>{shortNodeName(pid)}</span>
                     </button>
@@ -468,7 +481,7 @@ export function FullLineageView({
                       type="button"
                       className="list-item"
                       style={{ padding: "7px 10px", background: "var(--bg-surface-2)" }}
-                      onClick={() => setFocusedId(cid)}
+                      onClick={() => handleFocusNode(cid)}
                     >
                       <span style={{ fontSize: 12.5, fontWeight: 500 }}>{shortNodeName(cid)}</span>
                     </button>
@@ -480,16 +493,28 @@ export function FullLineageView({
             {focusedDetail && Object.keys(focusedDetail.columns || {}).length > 0 && (
               <div>
                 <div className="section-eyebrow" style={{ marginBottom: 7 }}>
-                  Columns ({Object.keys(focusedDetail.columns).length})
+                  Columns ({Object.keys(focusedDetail.columns).length}) · Click for CLL
                 </div>
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
                   {Object.keys(focusedDetail.columns)
-                    .slice(0, 10)
-                    .map((col) => (
-                      <span key={col} className="code-chip">
-                        {col}
-                      </span>
-                    ))}
+                    .slice(0, 14)
+                    .map((col) =>
+                      onInspectColumn ? (
+                        <button
+                          key={col}
+                          type="button"
+                          className="code-chip code-chip--interactive"
+                          onClick={() => onInspectColumn(focusedNode.unique_id, col)}
+                          title={`Inspect column lineage for ${focusedNode.name}.${col}`}
+                        >
+                          {col}
+                        </button>
+                      ) : (
+                        <span key={col} className="code-chip">
+                          {col}
+                        </span>
+                      )
+                    )}
                 </div>
               </div>
             )}

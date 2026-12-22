@@ -1,6 +1,9 @@
+import argparse
 import json
+import os
+import uuid
 from datetime import datetime, timedelta, timezone
-from app.db import get_db
+from app.db import ensure_v02_schema, get_db
 
 # Directed edges: (upstream_parent, downstream_child)
 EDGES = [
@@ -18,6 +21,7 @@ EDGES = [
     ("model.demo_shop.fct_orders", "model.demo_shop.fct_daily_revenue"),
     ("model.demo_shop.dim_customers", "model.demo_shop.mart_cohort_retention"),
     ("model.demo_shop.fct_orders", "model.demo_shop.mart_cohort_retention"),
+    ("model.demo_shop.fct_orders", "model.demo_shop.rpt_legacy_ledger"),
 ]
 
 NODES = [
@@ -227,8 +231,8 @@ NODES = [
         ),
         "columns": {
             "order_id": {"name": "order_id", "type": "BIGINT", "description": "Primary key"},
-            "customer_id": {"name": "customer_id", "type": "BIGINT", "description": "Foreign key to dim_customers"},
-            "order_status": {"name": "order_status", "type": "VARCHAR", "description": "Order fulfillment status"},
+            "customer_id": {"name": "customer_id", "type": "BIGINT", "description": ""},
+            "order_status": {"name": "order_status", "type": "VARCHAR", "description": ""},
             "gross_revenue_usd": {"name": "gross_revenue_usd", "type": "NUMERIC(12,2)", "description": "Total settled order revenue in USD"},
         },
     },
@@ -276,6 +280,113 @@ NODES = [
             "cohort_revenue_usd": {"name": "cohort_revenue_usd", "type": "NUMERIC(14,2)", "description": "Total cohort revenue"},
         },
     },
+    {
+        "unique_id": "model.demo_shop.rpt_legacy_ledger",
+        "resource_type": "model",
+        "name": "rpt_legacy_ledger",
+        "database_name": "analytics",
+        "schema_name": "finance",
+        "description": "ERP reconciliation report joining fct_orders with an external legacy GL table.",
+        "compiled_code": (
+            "SELECT\n"
+            "    f.order_id,\n"
+            "    f.gross_revenue_usd,\n"
+            "    gl.gl_account_code,\n"
+            "    CASE WHEN f.order_status = 'completed' THEN 'POSTED' ELSE 'PENDING' END AS ledger_state,\n"
+            "    CURRENT_TIMESTAMP AS snapshot_at\n"
+            "FROM analytics.marts.fct_orders f\n"
+            "LEFT JOIN legacy_erp.gl_accounts gl ON f.order_id = gl.order_id"
+        ),
+        "columns": {
+            "order_id": {"name": "order_id", "type": "BIGINT", "description": ""},
+            "gross_revenue_usd": {"name": "gross_revenue_usd", "type": "NUMERIC(12,2)", "description": ""},
+            "gl_account_code": {"name": "gl_account_code", "type": "VARCHAR(32)", "description": "Legacy ERP GL account code"},
+            "ledger_state": {"name": "ledger_state", "type": "VARCHAR(16)", "description": "Mapped ERP posting status"},
+            "snapshot_at": {"name": "snapshot_at", "type": "TIMESTAMPTZ", "description": "Report extraction timestamp"},
+        },
+    },
+]
+
+COLUMN_LINEAGE_EDGES = [
+    # stg_orders
+    ("source.demo_shop.raw.orders", "id", "model.demo_shop.stg_orders", "order_id", "renamed", None),
+    ("source.demo_shop.raw.orders", "customer_id", "model.demo_shop.stg_orders", "customer_id", "passthrough", None),
+    ("source.demo_shop.raw.orders", "status", "model.demo_shop.stg_orders", "order_status", "derived", "LOWER(status)"),
+    ("source.demo_shop.raw.orders", "created_at", "model.demo_shop.stg_orders", "ordered_at", "derived", "created_at::TIMESTAMP"),
+    # stg_payments
+    ("source.demo_shop.raw.payments", "id", "model.demo_shop.stg_payments", "payment_id", "renamed", None),
+    ("source.demo_shop.raw.payments", "order_id", "model.demo_shop.stg_payments", "order_id", "passthrough", None),
+    ("source.demo_shop.raw.payments", "payment_method", "model.demo_shop.stg_payments", "payment_method", "passthrough", None),
+    ("source.demo_shop.raw.payments", "amount_cents", "model.demo_shop.stg_payments", "amount_usd", "derived", "(amount_cents / 100.0)::NUMERIC(12,2)"),
+    # stg_customers
+    ("source.demo_shop.raw.customers", "id", "model.demo_shop.stg_customers", "customer_id", "renamed", None),
+    ("source.demo_shop.raw.customers", "email", "model.demo_shop.stg_customers", "email", "derived", "LOWER(TRIM(email))"),
+    ("source.demo_shop.raw.customers", "country_code", "model.demo_shop.stg_customers", "country_code", "derived", "UPPER(country_code)"),
+    ("source.demo_shop.raw.customers", "signed_up_at", "model.demo_shop.stg_customers", "signup_date", "derived", "signed_up_at::DATE"),
+    # int_order_payments
+    ("model.demo_shop.stg_orders", "order_id", "model.demo_shop.int_order_payments", "order_id", "passthrough", None),
+    ("model.demo_shop.stg_payments", "payment_id", "model.demo_shop.int_order_payments", "payment_count", "derived", "COUNT(p.payment_id)"),
+    ("model.demo_shop.stg_payments", "amount_usd", "model.demo_shop.int_order_payments", "total_paid_usd", "derived", "COALESCE(SUM(p.amount_usd), 0)"),
+    # int_customer_orders
+    ("model.demo_shop.stg_customers", "customer_id", "model.demo_shop.int_customer_orders", "customer_id", "passthrough", None),
+    ("model.demo_shop.stg_orders", "ordered_at", "model.demo_shop.int_customer_orders", "first_order_at", "derived", "MIN(o.ordered_at)"),
+    ("model.demo_shop.stg_orders", "ordered_at", "model.demo_shop.int_customer_orders", "latest_order_at", "derived", "MAX(o.ordered_at)"),
+    ("model.demo_shop.stg_orders", "order_id", "model.demo_shop.int_customer_orders", "lifetime_orders", "derived", "COUNT(o.order_id)"),
+    # dim_customers
+    ("model.demo_shop.stg_customers", "customer_id", "model.demo_shop.dim_customers", "customer_id", "passthrough", None),
+    ("model.demo_shop.stg_customers", "country_code", "model.demo_shop.dim_customers", "country_code", "passthrough", None),
+    ("model.demo_shop.stg_customers", "signup_date", "model.demo_shop.dim_customers", "signup_date", "passthrough", None),
+    ("model.demo_shop.int_customer_orders", "lifetime_orders", "model.demo_shop.dim_customers", "lifetime_orders", "derived", "COALESCE(co.lifetime_orders, 0)"),
+    # fct_orders
+    ("model.demo_shop.stg_orders", "order_id", "model.demo_shop.fct_orders", "order_id", "passthrough", None),
+    ("model.demo_shop.stg_orders", "customer_id", "model.demo_shop.fct_orders", "customer_id", "passthrough", None),
+    ("model.demo_shop.stg_orders", "order_status", "model.demo_shop.fct_orders", "order_status", "passthrough", None),
+    ("model.demo_shop.int_order_payments", "total_paid_usd", "model.demo_shop.fct_orders", "gross_revenue_usd", "renamed", None),
+    # fct_daily_revenue
+    ("model.demo_shop.fct_orders", "order_id", "model.demo_shop.fct_daily_revenue", "order_count", "derived", "COUNT(order_id)"),
+    ("model.demo_shop.fct_orders", "gross_revenue_usd", "model.demo_shop.fct_daily_revenue", "daily_gmv_usd", "derived", "SUM(gross_revenue_usd)"),
+    # mart_cohort_retention
+    ("model.demo_shop.dim_customers", "signup_date", "model.demo_shop.mart_cohort_retention", "cohort_month", "derived", "DATE_TRUNC('month', d.signup_date)::DATE"),
+    ("model.demo_shop.fct_orders", "customer_id", "model.demo_shop.mart_cohort_retention", "active_customers", "derived", "COUNT(DISTINCT f.customer_id)"),
+    ("model.demo_shop.fct_orders", "gross_revenue_usd", "model.demo_shop.mart_cohort_retention", "cohort_revenue_usd", "derived", "SUM(f.gross_revenue_usd)"),
+    # rpt_legacy_ledger (partial lineage example with external unmapped table)
+    ("model.demo_shop.fct_orders", "order_id", "model.demo_shop.rpt_legacy_ledger", "order_id", "passthrough", None),
+    ("model.demo_shop.fct_orders", "gross_revenue_usd", "model.demo_shop.rpt_legacy_ledger", "gross_revenue_usd", "passthrough", None),
+    (None, None, "model.demo_shop.rpt_legacy_ledger", "gl_account_code", "unknown", "gl.gl_account_code"),
+    (
+        "model.demo_shop.fct_orders",
+        "order_status",
+        "model.demo_shop.rpt_legacy_ledger",
+        "ledger_state",
+        "derived",
+        "CASE WHEN f.order_status = 'completed' THEN 'POSTED' ELSE 'PENDING' END",
+    ),
+    (None, None, "model.demo_shop.rpt_legacy_ledger", "snapshot_at", "source", "CURRENT_TIMESTAMP"),
+]
+
+COLUMN_LINEAGE_STATUSES = [
+    ("model.demo_shop.stg_orders", "postgres", "complete", None, None, {}),
+    ("model.demo_shop.stg_payments", "postgres", "complete", None, None, {}),
+    ("model.demo_shop.stg_customers", "postgres", "complete", None, None, {}),
+    ("model.demo_shop.int_order_payments", "postgres", "complete", None, None, {}),
+    ("model.demo_shop.int_customer_orders", "postgres", "complete", None, None, {}),
+    ("model.demo_shop.dim_customers", "postgres", "complete", None, None, {}),
+    ("model.demo_shop.fct_orders", "postgres", "complete", None, None, {}),
+    ("model.demo_shop.fct_daily_revenue", "postgres", "complete", None, None, {}),
+    ("model.demo_shop.mart_cohort_retention", "postgres", "complete", None, None, {}),
+    (
+        "model.demo_shop.rpt_legacy_ledger",
+        "postgres",
+        "partial",
+        "unmapped_table_reference",
+        "Referenced table(s) (legacy_erp.gl_accounts) do not match any manifest dependency.",
+        {
+            "gl_account_code": {
+                "code": "unmapped_table_reference",
+                "message": "Referenced table(s) (legacy_erp.gl_accounts) do not match any manifest dependency.",
+            }
+        },
+    ),
 ]
 
 
@@ -288,18 +399,34 @@ def build_lineage_maps():
     return parents_map, children_map
 
 
-def seed():
+def seed(target_project_id: str | None = None):
     now = datetime.now(timezone.utc)
     parents_map, children_map = build_lineage_maps()
+    ensure_v02_schema()
 
     with get_db() as conn:
-        project = conn.execute(
-            "SELECT id, name FROM projects WHERE name = 'demo-shop' LIMIT 1"
-        ).fetchone()
-        if not project:
-            project = conn.execute("SELECT id, name FROM projects LIMIT 1").fetchone()
-        if not project:
-            raise RuntimeError("No project found in DB. Create 'demo-shop' first.")
+        if target_project_id:
+            project = conn.execute(
+                "SELECT id, name FROM projects WHERE id = %s",
+                (uuid.UUID(target_project_id),),
+            ).fetchone()
+            if not project:
+                raise RuntimeError(f"Project {target_project_id} not found in DB.")
+        else:
+            project = conn.execute(
+                """
+                SELECT id, name FROM projects
+                WHERE name = 'demo-shop'
+                ORDER BY created_at DESC
+                LIMIT 1
+                """
+            ).fetchone()
+            if not project:
+                project = conn.execute(
+                    "SELECT id, name FROM projects ORDER BY created_at DESC LIMIT 1"
+                ).fetchone()
+            if not project:
+                raise RuntimeError("No project found in DB. Create 'demo-shop' first.")
 
         project_id = project["id"]
         print(f"Seeding project: {project['name']} ({project_id})")
@@ -307,6 +434,8 @@ def seed():
         # Clear old demo rows for a clean slate
         conn.execute("DELETE FROM runs WHERE project_id = %s", (project_id,))
         conn.execute("DELETE FROM catalog_nodes WHERE project_id = %s", (project_id,))
+        conn.execute("DELETE FROM column_lineage_edges WHERE project_id = %s", (project_id,))
+        conn.execute("DELETE FROM column_lineage_status WHERE project_id = %s", (project_id,))
 
         # 1. Insert 12 catalog nodes
         with conn.cursor() as cur:
@@ -335,6 +464,45 @@ def seed():
                         now - timedelta(minutes=25),
                     )
                     for n in NODES
+                ],
+            )
+
+        # 1b. Insert column-level lineage edges & status records
+        with conn.cursor() as cur:
+            cur.executemany(
+                """
+                INSERT INTO column_lineage_edges (
+                    project_id, source_node_id, source_column,
+                    target_node_id, target_column,
+                    transformation_type, expression
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                """,
+                [
+                    (project_id, src_nid, src_col, tgt_nid, tgt_col, ttype, expr)
+                    for src_nid, src_col, tgt_nid, tgt_col, ttype, expr in COLUMN_LINEAGE_EDGES
+                ],
+            )
+            cur.executemany(
+                """
+                INSERT INTO column_lineage_status (
+                    project_id, unique_id, dialect, status,
+                    warning_code, warning_message, column_warnings, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+                """,
+                [
+                    (
+                        project_id,
+                        uid,
+                        dialect,
+                        st,
+                        wcode,
+                        wmsg,
+                        json.dumps(col_warns),
+                        now - timedelta(minutes=25),
+                    )
+                    for uid, dialect, st, wcode, wmsg, col_warns in COLUMN_LINEAGE_STATUSES
                 ],
             )
 
@@ -415,8 +583,18 @@ def seed():
                 )
 
         conn.commit()
-        print("Done! Seeded 12 catalog nodes and 6 historical runs.")
+        print(
+            f"Done! Seeded {len(NODES)} catalog nodes, "
+            f"{len(COLUMN_LINEAGE_EDGES)} column-lineage edges, and 6 historical runs."
+        )
 
 
 if __name__ == "__main__":
-    seed()
+    parser = argparse.ArgumentParser(description="Seed demo dbt-pulse project data.")
+    parser.add_argument(
+        "--project-id",
+        default=os.getenv("SEED_PROJECT_ID"),
+        help="Optional UUID of the specific project to seed (defaults to latest 'demo-shop').",
+    )
+    args = parser.parse_args()
+    seed(args.project_id)

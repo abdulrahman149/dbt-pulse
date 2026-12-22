@@ -21,7 +21,9 @@ Every time dbt runs (`dbt build`, `dbt run`, `dbt test`, `dbt docs generate`), i
 
 - **Project Overview** — At-a-glance health summary, pass-rate ring, build-history bar chart, runtime trend sparkline, documentation coverage percentage, slowest models, and active failure callouts.
 - **Data Catalog & SQL Inspector** — Full-text PostgreSQL search across models, sources, seeds, snapshots, and tests, complete with column types/descriptions, syntax-highlighted compiled SQL, safe `dbt build --select` copy commands, and per-node run history.
-- **Interactive Lineage DAG** — Full project dependency graph powered by React Flow (`@xyflow/react`) with upstream/downstream blast-radius highlighting, resource filtering, minimap navigation, and live latest-run status dots.
+- **Metadata-Only Column-Level Lineage (CLL)** — Zero warehouse credentials required. Parses compiled SQL at ingest time via `sqlglot` (prioritized for **Oracle**—supporting `SCHEMA.TABLE`, `(+)` outer joins, `NVL`, `DECODE`, `DUAL`, and `CONNECT BY`—plus Postgres, Snowflake, BigQuery, DuckDB, T-SQL, Redshift, Databricks/Spark, Trino, and MySQL) and traverses multi-hop upstream/downstream column lineage on read using PostgreSQL `WITH RECURSIVE` queries.
+- **Documentation & Impact Exports** — Color-coded transformation badges (`Passthrough`, `Renamed`, `Derived`, `Source`, `Unknown`), syntax-highlighted SQL formula previews, automatic **inherited column descriptions** from the nearest documented upstream column with one-click **Copy `schema.yml` snippet**, explicit partial-lineage warnings, shareable column deep links (`?tab=catalog&node=...&col=...`), and one-click **Copy Markdown Table** / **Copy Mermaid Diagram** exports.
+- **Interactive Lineage DAG** — Full project dependency graph powered by React Flow (`@xyflow/react`) with upstream/downstream blast-radius highlighting, clickable column chips to jump straight to column lineage, resource filtering, minimap navigation, and live latest-run status dots.
 - **Run Explorer** — Historical timeline of every dbt invocation with pass/fail/warn/skip counts, full error stack traces, duration bars, and rows affected.
 - **Slack Failure Alerts** — Sends formatted Slack Block Kit alerts automatically whenever a dbt build has failed models or tests.
 - **Built for Speed & Ergonomics** — Keyboard-first Command Palette (`Ctrl+K` / `Cmd+K`), Warm Charcoal Dark & Archival Paper Light themes, drag-and-drop artifact upload modal, and a built-in **offline sample mode** so you can explore the UI immediately without setting up a database.
@@ -35,7 +37,7 @@ flowchart LR
     DBT["dbt Core (CI / Local)\nmanifest.json · run_results.json · catalog.json"]
     ACT["GitHub Action (action.yml)\nor UI / curl Upload (gzip)"]
     API["FastAPI Backend\nPOST /v1/ingest · /v1/projects/*"]
-    PG[("PostgreSQL 16\ncatalog_nodes · runs · run_results")]
+    PG[("PostgreSQL 16\ncatalog_nodes · column_lineage_* · runs")]
     UI["React + TypeScript Dashboard\nOverview · Catalog · Lineage · Runs"]
     SLK["Slack Block Kit Alert\n(on build failure)"]
 
@@ -46,14 +48,14 @@ flowchart LR
 ```
 
 1. **Extract & Compress:** After your dbt run finishes, `action.yml` (or the UI Upload modal / `curl`) gzips `manifest.json`, `run_results.json`, and optional `catalog.json` and POSTs them to `POST /v1/ingest` using your project's **ingest key** (`dbtp_...`).
-2. **Parse & Store:** The FastAPI backend validates payload size and gzip bounds, merges warehouse column types from `catalog.json` case-insensitively with `manifest.json` descriptions, upserts the catalog & lineage graph into PostgreSQL, records run timings/errors, and prunes deleted models.
+2. **Parse & Store:** The FastAPI backend validates payload size and gzip bounds, merges warehouse column types from `catalog.json` case-insensitively with `manifest.json` descriptions, extracts 1-hop column-level lineage & transformation formulas via `sqlglot` (with explicit partial-lineage warnings and zero warehouse connections), upserts the catalog & lineage graph into PostgreSQL, records run timings/errors, and prunes deleted models.
 3. **Alert & Explore:** If any nodes failed and a Slack webhook is configured, an async Block Kit alert fires automatically. Team members connect to the React dashboard with a **read-only key** (`dbtp_ro_...`) to search models, trace lineage, and debug errors.
 
 ### Tech Stack
 
 | Layer | Technology |
 | :--- | :--- |
-| **Backend** | Python 3.10+, FastAPI, Uvicorn, `psycopg` v3 |
+| **Backend** | Python 3.10+, FastAPI, Uvicorn, `psycopg` v3, `sqlglot[c]` |
 | **Database** | PostgreSQL 16 (JSONB columns, `TSVECTOR` GIN full-text search) |
 | **Frontend** | React 19, TypeScript, Vite, `@xyflow/react`, `lucide-react` |
 | **CI Integration** | Composite GitHub Action ([`action.yml`](./action.yml)) |
@@ -133,10 +135,10 @@ npm run dev
 Open **http://localhost:5173**.
 
 #### 4. (Optional) Seed Demo Data
-Want to explore with 12 realistic models/sources, lineage edges, and 6 historical runs?
+Want to explore with 13 realistic models/sources, 37 column-lineage edges (including inherited descriptions and a partial-lineage warning), and 6 historical runs?
 
 1. Create a project named `demo-shop` via `POST /v1/projects` (see step 3 above) and save its `read_api_key`.
-2. Run the seed script from `backend/`:
+2. Run the seed script from `backend/` (defaults to the most recently created `demo-shop`, or pass `--project-id <uuid>`):
    ```bash
    python seed_demo.py
    ```
@@ -195,7 +197,8 @@ Click **Upload** in the top navigation bar, enter your project's **ingest key** 
 | `GET` | `/v1/project` | `X-API-Key` (read/write) | Get current project metadata and key scope |
 | `GET` | `/v1/projects/{id}/catalog` | `X-API-Key` (read/write) | Search & filter catalog nodes (`q`, `resource_type`, `limit`, `offset`) |
 | `GET` | `/v1/projects/{id}/lineage` | `X-API-Key` (read/write) | Fetch full project lineage graph in a single request |
-| `GET` | `/v1/projects/{id}/nodes/{uid}` | `X-API-Key` (read/write) | Node columns, compiled SQL, lineage, and recent runs |
+| `GET` | `/v1/projects/{id}/nodes/{uid}` | `X-API-Key` (read/write) | Node columns, compiled SQL, lineage, CLL summary & batched inherited descriptions, and recent runs |
+| `GET` | `/v1/projects/{id}/nodes/{uid}/columns/{col}/lineage` | `X-API-Key` (read/write) | Multi-hop recursive upstream/downstream column lineage (`direction`, `max_depth`), formulas, warnings & inherited docs |
 | `GET` | `/v1/projects/{id}/runs` | `X-API-Key` (read/write) | Recent dbt invocations with pass/fail/warn/skip counts |
 | `GET` | `/v1/projects/{id}/runs/{run_id}` | `X-API-Key` (read/write) | Detailed per-node execution results for a run |
 

@@ -224,14 +224,17 @@ const SQL_KEYWORDS = new Set([
   "UNION", "ALL", "DISTINCT", "CASE", "WHEN", "THEN", "ELSE", "END",
   "CAST", "OVER", "PARTITION", "QUALIFY", "INTO", "VALUES", "CREATE",
   "TABLE", "VIEW", "INSERT", "UPDATE", "DELETE", "SET", "TRUE", "FALSE",
-  "BETWEEN", "LIKE", "ILIKE", "EXISTS", "USING",
+  "BETWEEN", "LIKE", "ILIKE", "EXISTS", "USING", "CONNECT", "PRIOR",
+  "START", "DUAL", "MERGE", "MATCHED", "FETCH", "FIRST", "ROWS", "ONLY",
 ]);
 
 const SQL_FUNCTIONS = new Set([
   "SUM", "COUNT", "AVG", "MIN", "MAX", "COALESCE", "NULLIF", "ROUND",
-  "LOWER", "UPPER", "TRIM", "LENGTH", "SUBSTRING", "CONCAT", "DATE_TRUNC",
+  "LOWER", "UPPER", "TRIM", "LENGTH", "SUBSTRING", "SUBSTR", "CONCAT", "DATE_TRUNC",
   "DATE_PART", "EXTRACT", "ROW_NUMBER", "RANK", "DENSE_RANK", "LAG", "LEAD",
   "FIRST_VALUE", "LAST_VALUE", "NOW", "CURRENT_TIMESTAMP", "ABS", "FLOOR", "CEIL",
+  "NVL", "NVL2", "DECODE", "SYSDATE", "SYSTIMESTAMP", "TRUNC", "TO_DATE",
+  "TO_CHAR", "TO_NUMBER", "LISTAGG", "REGEXP_REPLACE", "SYS_CONNECT_BY_PATH",
 ]);
 
 const TOKEN_REGEX =
@@ -264,4 +267,278 @@ export function tokenizeSqlLine(line: string): SqlToken[] {
     }
   }
   return tokens;
+}
+
+/* ==========================================================================
+   Column-Level Lineage (CLL) Visual Metadata & Safe Export Helpers
+   ========================================================================== */
+
+export type TransformationType =
+  | "passthrough"
+  | "renamed"
+  | "derived"
+  | "source"
+  | "unknown";
+
+export type LineageParseStatus = "complete" | "partial" | "skipped" | "failed";
+
+export interface BadgeVisualMeta {
+  label: string;
+  color: string;
+  bg: string;
+  border: string;
+}
+
+export function getTransformationMeta(type?: string | null): BadgeVisualMeta {
+  switch ((type || "").toLowerCase()) {
+    case "passthrough":
+      return {
+        label: "Passthrough",
+        color: "var(--ok)",
+        bg: "var(--ok-soft)",
+        border: "var(--ok-border)",
+      };
+    case "renamed":
+      return {
+        label: "Renamed",
+        color: "var(--info)",
+        bg: "var(--info-soft)",
+        border: "var(--info-border)",
+      };
+    case "derived":
+      return {
+        label: "Derived",
+        color: "var(--accent)",
+        bg: "var(--accent-soft)",
+        border: "var(--accent-border)",
+      };
+    case "source":
+      return {
+        label: "Source",
+        color: "var(--warn)",
+        bg: "var(--warn-soft)",
+        border: "var(--warn-border)",
+      };
+    default:
+      return {
+        label: "Unknown",
+        color: "var(--text-muted)",
+        bg: "var(--bg-surface-2)",
+        border: "var(--border-subtle)",
+      };
+  }
+}
+
+export function getLineageStatusMeta(status?: string | null): BadgeVisualMeta {
+  switch ((status || "").toLowerCase()) {
+    case "complete":
+      return {
+        label: "CLL Complete",
+        color: "var(--ok)",
+        bg: "var(--ok-soft)",
+        border: "var(--ok-border)",
+      };
+    case "partial":
+      return {
+        label: "Partial Lineage",
+        color: "var(--warn)",
+        bg: "var(--warn-soft)",
+        border: "var(--warn-border)",
+      };
+    case "skipped":
+      return {
+        label: "Lineage Skipped",
+        color: "var(--text-secondary)",
+        bg: "var(--bg-surface-2)",
+        border: "var(--border-default)",
+      };
+    case "failed":
+      return {
+        label: "Lineage Failed",
+        color: "var(--err)",
+        bg: "var(--err-soft)",
+        border: "var(--err-border)",
+      };
+    default:
+      return {
+        label: "Lineage Unavailable",
+        color: "var(--text-muted)",
+        bg: "var(--bg-surface-2)",
+        border: "var(--border-subtle)",
+      };
+  }
+}
+
+function stripControlChars(text: string): string {
+  return [...text]
+    .filter((ch) => {
+      const code = ch.charCodeAt(0);
+      return code >= 0x20 && code !== 0x7f;
+    })
+    .join("");
+}
+
+function yamlDoubleQuoted(text: string): string {
+  const cleaned = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const escaped = cleaned
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/\n/g, "\\n")
+    .replace(/\t/g, "\\t");
+  return `"${escaped}"`;
+}
+
+export function buildSchemaYmlSnippet(
+  modelName: string,
+  columnName: string,
+  description: string
+): string {
+  const safeModel = stripControlChars(modelName).trim() || "model_name";
+  const safeCol = stripControlChars(columnName).trim() || "column_name";
+  return [
+    "models:",
+    `  - name: ${safeModel}`,
+    "    columns:",
+    `      - name: ${safeCol}`,
+    `        description: ${yamlDoubleQuoted(description.trim())}`,
+  ].join("\n");
+}
+
+function escapeMarkdownCell(text: string | null | undefined): string {
+  if (!text) return "—";
+  return text
+    .replace(/\r?\n/g, " ")
+    .replace(/\|/g, "\\|")
+    .replace(/`/g, "'")
+    .trim();
+}
+
+export interface ExportLineageEdge {
+  source_node_id: string | null;
+  source_node_name?: string | null;
+  source_column: string | null;
+  target_node_id: string;
+  target_node_name?: string | null;
+  target_column: string;
+  transformation_type: string;
+  expression: string | null;
+  depth: number;
+}
+
+export interface ExportLineageNode {
+  unique_id: string;
+  name: string;
+  column: string;
+  description?: string | null;
+  direction: "upstream" | "current" | "downstream";
+  depth: number;
+}
+
+export function buildColumnLineageMarkdown(params: {
+  modelName: string;
+  columnName: string;
+  transformationType?: string | null;
+  expression?: string | null;
+  description?: string | null;
+  upstreamEdges: ExportLineageEdge[];
+  downstreamEdges: ExportLineageEdge[];
+  nodeDescriptions?: Record<string, string>;
+}): string {
+  const lines: string[] = [
+    `### Column Lineage: \`${escapeMarkdownCell(params.modelName)}.${escapeMarkdownCell(params.columnName)}\``,
+    "",
+  ];
+  if (params.description) {
+    lines.push(`> ${escapeMarkdownCell(params.description)}`, "");
+  }
+  lines.push(
+    "| Direction | Hop | From | To | Transformation | Formula | Description |",
+    "| --- | ---: | --- | --- | --- | --- | --- |"
+  );
+
+  const descMap = params.nodeDescriptions || {};
+  const addRows = (direction: string, edges: ExportLineageEdge[]) => {
+    for (const e of edges) {
+      const fromModel = e.source_node_name || (e.source_node_id ? shortNodeName(e.source_node_id) : "—");
+      const toModel = e.target_node_name || shortNodeName(e.target_node_id);
+      const fromCol = e.source_column ? `\`${escapeMarkdownCell(fromModel)}.${escapeMarkdownCell(e.source_column)}\`` : "*(constant)*";
+      const toCol = `\`${escapeMarkdownCell(toModel)}.${escapeMarkdownCell(e.target_column)}\``;
+      const formula = e.expression ? `\`${escapeMarkdownCell(e.expression)}\`` : "—";
+      const key =
+        direction === "Upstream" && e.source_node_id && e.source_column
+          ? `${e.source_node_id}::${e.source_column.toLowerCase()}`
+          : `${e.target_node_id}::${e.target_column.toLowerCase()}`;
+      const desc = escapeMarkdownCell(descMap[key]);
+      lines.push(
+        `| ${direction} | ${e.depth} | ${fromCol} | ${toCol} | ${getTransformationMeta(e.transformation_type).label} | ${formula} | ${desc} |`
+      );
+    }
+  };
+
+  addRows("Upstream", params.upstreamEdges);
+  addRows("Downstream", params.downstreamEdges);
+
+  if (params.upstreamEdges.length === 0 && params.downstreamEdges.length === 0) {
+    const formula = params.expression ? `\`${escapeMarkdownCell(params.expression)}\`` : "—";
+    lines.push(
+      `| Current | 0 | — | \`${escapeMarkdownCell(params.modelName)}.${escapeMarkdownCell(params.columnName)}\` | ${getTransformationMeta(params.transformationType).label} | ${formula} | ${escapeMarkdownCell(params.description)} |`
+    );
+  }
+
+  return lines.join("\n");
+}
+
+function escapeMermaidLabel(text: string): string {
+  return stripControlChars(text)
+    .replace(/"/g, "'")
+    .replace(/[<>]/g, "")
+    .replace(/[[\]{}()]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function buildColumnLineageMermaid(params: {
+  currentNodeId: string;
+  currentModelName: string;
+  currentColumn: string;
+  upstreamEdges: ExportLineageEdge[];
+  downstreamEdges: ExportLineageEdge[];
+}): string {
+  const lines: string[] = ["flowchart LR"];
+  const idMap = new Map<string, string>();
+
+  const getNodeId = (nodeUniqueId: string, modelName: string, col: string): string => {
+    const key = `${nodeUniqueId}::${col.toLowerCase()}`;
+    const existing = idMap.get(key);
+    if (existing) return existing;
+    const id = `c${idMap.size}`;
+    idMap.set(key, id);
+    const label = escapeMermaidLabel(`${modelName}.${col}`);
+    lines.push(`  ${id}["${label}"]`);
+    return id;
+  };
+
+  const currentId = getNodeId(
+    params.currentNodeId,
+    params.currentModelName,
+    params.currentColumn
+  );
+  lines.push(`  style ${currentId} stroke:#e86a33,stroke-width:2px`);
+
+  const seenEdges = new Set<string>();
+  const allEdges = [...params.upstreamEdges, ...params.downstreamEdges];
+  for (const e of allEdges) {
+    if (!e.source_node_id || !e.source_column) continue;
+    const srcName = e.source_node_name || shortNodeName(e.source_node_id);
+    const tgtName = e.target_node_name || shortNodeName(e.target_node_id);
+    const srcId = getNodeId(e.source_node_id, srcName, e.source_column);
+    const tgtId = getNodeId(e.target_node_id, tgtName, e.target_column);
+    const edgeKey = `${srcId}->${tgtId}`;
+    if (seenEdges.has(edgeKey)) continue;
+    seenEdges.add(edgeKey);
+    const label = escapeMermaidLabel(e.transformation_type || "derived");
+    lines.push(`  ${srcId} -->|${label}| ${tgtId}`);
+  }
+
+  return lines.join("\n");
 }
